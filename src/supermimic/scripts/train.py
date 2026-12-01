@@ -33,6 +33,7 @@ class TrainConfig:
   @staticmethod
   def from_task(task_id: str) -> "TrainConfig":
     env_cfg = load_env_cfg(task_id, play=False)
+    env_cfg.seed = 0
     return TrainConfig(
       env=env_cfg,
       runner=SuperMimicRunnerCfg(),
@@ -57,6 +58,11 @@ def main() -> None:
 
   device = setup_device(args.device)
   print(f"[INFO] Loading environment: {chosen_task}")
+
+  if os.environ.get("WANDB_MODE") in {"offline", "disabled", "dryrun"} and (
+    not args.motion_file or args.runner.wandb_run_path is not None
+  ):
+    raise ValueError("Offline training requires --motion-file and no W&B warm start")
 
   if args.motion_file:
     # Local motions handed straight to MotionLoader (globs/concatenates).

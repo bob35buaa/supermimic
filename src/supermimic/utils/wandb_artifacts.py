@@ -71,6 +71,8 @@ def log_model_artifact(
   ``milestone_every``-th version, and any aliased version; deletes the rest.
   """
   assert wandb.run is not None, "log_model_artifact needs an active wandb run"
+  if wandb.run.settings.mode != "online":
+    return
   try:
     artifact = wandb.Artifact(f"model-{wandb.run.id}", type="model")
     for path in files:
