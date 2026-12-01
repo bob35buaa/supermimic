@@ -735,5 +735,13 @@ class SuperMimicRunner:
         upload = uploader.submit(log_model_artifact, checkpoint_files)
 
     uploader.shutdown()
-    (log_dir / "result.json").write_text(json.dumps(counts, indent=2) + "\n")
+    result = dict(counts)
+    if torch.device(self.device).type == "cuda":
+      result["torch_cuda_peak_allocated_bytes"] = torch.cuda.max_memory_allocated(
+        self.device
+      )
+      result["torch_cuda_peak_reserved_bytes"] = torch.cuda.max_memory_reserved(
+        self.device
+      )
+    (log_dir / "result.json").write_text(json.dumps(result, indent=2) + "\n")
     self._cleanup()

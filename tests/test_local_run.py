@@ -84,6 +84,7 @@ def test_final_checkpoint_and_counts_survive_nondivisible_intervals(
     replay_ratio=-1,
   )
   runner.task_id = "test"
+  runner.device = "cpu"
   runner.env = MagicMock(num_envs=2)
   runner._init_wandb = MagicMock()
   runner._seed_sim_history = MagicMock()
