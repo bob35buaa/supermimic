@@ -63,7 +63,10 @@ def evaluate(cfg: EvaluateCarryBoxConfig) -> dict:
   check_representation_matches(saved["task_id"], runner_cfg.representation)
   if runner_cfg.representation != "carrybox":
     raise ValueError("This evaluator requires a CarryBox checkpoint")
-  files = resolve_motion_file(cfg.motion_file)
+  source = cfg.motion_file
+  files = resolve_motion_file(
+    [path.strip() for path in source.split(",")] if "," in source else source
+  )
   if isinstance(files, str):
     files = [files]
   if not files or (cfg.video and len(files) != 1):
