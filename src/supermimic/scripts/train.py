@@ -34,9 +34,15 @@ class TrainConfig:
   def from_task(task_id: str) -> "TrainConfig":
     env_cfg = load_env_cfg(task_id, play=False)
     env_cfg.seed = 0
+    runner = SuperMimicRunnerCfg()
+    if "CarryBox" in task_id:
+      runner.representation = "carrybox"
+      runner.actor_obs = "proprio"
+      runner.history_length = 10
+      runner.slot_mix = {"motion": 1.0}
     return TrainConfig(
       env=env_cfg,
-      runner=SuperMimicRunnerCfg(),
+      runner=runner,
     )
 
 
@@ -83,6 +89,10 @@ def main() -> None:
   if "MaxCoord" in chosen_task and args.runner.representation == "gencoord":
     args.runner.representation = "maxcoord"
     print("[INFO] Auto-detected maxcoord representation from task_id")
+
+  from supermimic.runners.run_config import check_representation_matches
+
+  check_representation_matches(chosen_task, args.runner.representation)
 
   args.env.commands["motion"].sampling_mode = (
     "external" if args.runner.sampling_mode == "return" else args.runner.sampling_mode

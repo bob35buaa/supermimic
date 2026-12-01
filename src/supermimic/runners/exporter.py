@@ -304,6 +304,46 @@ def export_actor_as_onnx(
   Returns the list of file paths produced. Unknown task names are skipped
   with a warning rather than erroring.
   """
+  motion = env.command_manager.get_term("motion").motion
+  if hasattr(motion, "box_pos_w"):
+    wrapper = _SingleEncoderOnnx(actor, "motion", term_widths)
+    onnx_path = _export_module(
+      wrapper,
+      (torch.zeros(1, wrapper.input_size),),
+      ["obs"],
+      ["actions"],
+      path,
+      "policy_motion.onnx",
+    )
+    metadata = get_base_metadata(env, run_name)
+    sensor_names = list(metadata["observation_names"])
+    history_lengths = [actor.history_length] * len(sensor_names) + [1]
+    metadata.update(
+      task="CarryBox-M0",
+      input_layout="term-major sensor history, then actor goal",
+      sensor_term_widths=term_widths,
+      sensor_history_length=actor.history_length,
+      goal_names=[
+        "joint_pos_vel_10_stride5",
+        "current_box_target_pos_b",
+        "current_box_target_rot6d_b",
+        "current_contact_intent",
+        "anchor_rot6d_10_stride5_b",
+      ],
+      goal_widths=[580, 3, 6, 1, 60],
+      observation_names=sensor_names + ["motion_goal"],
+      observation_history_lengths=history_lengths,
+      observation_terms_history_length=history_lengths,
+      observation_terms_scale=list(metadata["observation_terms_scale"]) + [1.0],
+      observation_terms_clip=list(metadata["observation_terms_clip"])
+      + [[float("-inf"), float("inf")]],
+      observation_terms_flatten_history_dim=list(
+        metadata["observation_terms_flatten_history_dim"]
+      ) + [True],
+      box_pose_frame="pelvis link; relative position and rot6d",
+    )
+    attach_metadata_to_onnx(onnx_path, metadata)
+    return [onnx_path]
   written: list[str] = []
   for ts in actor.task_specs:
     fn = _TASK_EXPORTERS.get(ts.name)

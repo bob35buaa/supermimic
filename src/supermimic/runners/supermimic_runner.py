@@ -32,6 +32,7 @@ from supermimic.sim_context import SimContext
 from supermimic.tasks.task_spec import (
   TasksCfg,
   build_actor_obs_td,
+  make_motion_task,
   resolve_task_specs,
 )
 from supermimic.utils.helpers import (
@@ -131,7 +132,11 @@ def build_world_model(
 
   print(f"[INFO] State Dim: {num_full_state}, Goal Dim: {num_goals}")
 
-  sim_context = SimContext.from_env(env.unwrapped)
+  sim_context = (
+    SimContext([], []).to(device)
+    if cfg.representation == "carrybox" and not env.cfg.events
+    else SimContext.from_env(env.unwrapped)
+  )
   sim_ctx_dim = sim_context.output_dim
   print(
     f"[INFO] Sim Context: {sim_ctx_dim} dim ({[s.name for s in sim_context.specs]})"
@@ -185,10 +190,15 @@ def build_actor(
     if cfg.actor_obs == "rep_state"
     else representation.proprio_obs_dim(wm.num_actions)
   )
+  task_specs = (
+    [make_motion_task(representation, wm.num_goals)]
+    if cfg.representation == "carrybox"
+    else resolve_task_specs(cfg.tasks, representation, wm.num_goals, device)
+  )
   return MultiEncoderAE(
     obs_dim=obs_dim,
     action_dim=wm.num_actions,
-    task_specs=resolve_task_specs(cfg.tasks, representation, wm.num_goals, device),
+    task_specs=task_specs,
     slot_mix=cfg.slot_mix,
     latent_dim=cfg.latent_dim,
     hidden_dims=cfg.actor_hidden_dims,
@@ -337,7 +347,11 @@ class SuperMimicRunner:
       schema["actor_obs"] = FieldSpec(
         self._representation.proprio_obs_dim(self._num_actions)
       )
-    schema["sim_ctx"] = FieldSpec(self._sim_context.output_dim)
+    context_dim = self._sim_context.output_dim
+    schema["sim_ctx"] = FieldSpec(context_dim if context_dim else (0,))
+    if self.cfg.representation == "carrybox":
+      schema["next_state"] = FieldSpec(self._representation.full_state_dim)
+      schema["contact_forces"] = FieldSpec(4 * 3)
     return schema
 
   def _step_and_store(
@@ -372,6 +386,10 @@ class SuperMimicRunner:
       "truncated": truncated,
       **extra_fields,
     }
+    if self.cfg.representation == "carrybox":
+      recorder = self.env.unwrapped.recorder_manager.get_term("carrybox_transition")
+      fields["next_state"] = recorder.post_state
+      fields["contact_forces"] = recorder.contact_forces.flatten(1)
     self.replay_buffer.insert(TensorDict(fields, batch_size=[self.env.num_envs]))
 
     self._pending_norm_updates.append(
@@ -507,7 +525,12 @@ class SuperMimicRunner:
 
     policy_cfg = self.cfg.policy
 
-    self.wm_env = WorldModelEnv(
+    env_class = WorldModelEnv
+    if self.cfg.representation == "carrybox":
+      from supermimic.envs.carrybox_world_model_env import CarryBoxWorldModelEnv
+
+      env_class = CarryBoxWorldModelEnv
+    self.wm_env = env_class(
       dynamics=self._dynamics,
       representation=self._representation,
       env=self.env,

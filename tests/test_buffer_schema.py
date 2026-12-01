@@ -15,7 +15,7 @@ class _Runner(SuperMimicRunner):
     )
     self._num_actions = 29
     self._sim_context = SimpleNamespace(output_dim=3)
-    self.cfg = SimpleNamespace(history_length=history_length)
+    self.cfg = SimpleNamespace(history_length=history_length, representation="gencoord")
 
 
 def test_actor_obs_stored_only_for_proprio_with_history():

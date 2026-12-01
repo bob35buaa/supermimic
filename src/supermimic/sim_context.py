@@ -188,6 +188,8 @@ class SimContext(nn.Module):
 
   def read(self, env: ManagerBasedRlEnv) -> torch.Tensor:
     """Normalized per-env context ``(num_envs, output_dim)``, in spec order."""
+    if not self.specs:
+      return self.mean.new_empty((env.num_envs, 0))
     return (torch.cat([s.read(env) for s in self.specs], -1) - self.mean) / self.scale
 
   def find(self, name: str) -> slice | None:

@@ -102,6 +102,9 @@ def predict_windows(
   states: torch.Tensor,
   actions: torch.Tensor,
   sim_context: torch.Tensor,
+  *,
+  horizons: tuple[int, ...] = HORIZONS,
+  error_fn=prediction_errors,
 ) -> tuple[dict[str, np.ndarray], dict]:
   """H actual actions predict H POST states, initialized only from states[start]."""
   if states.ndim != 2 or actions.ndim != 2 or len(states) != len(actions) + 1:
@@ -111,7 +114,9 @@ def predict_windows(
   arrays: dict[str, np.ndarray] = {}
   summary = {}
   rep = wm.representation
-  for horizon in HORIZONS:
+  for horizon in horizons:
+    if horizon < 1:
+      raise ValueError("Prediction horizons must be positive")
     count = max(0, len(actions) - horizon + 1)
     prefix = f"h{horizon}"
     starts = torch.arange(count, device=states.device)
@@ -139,7 +144,7 @@ def predict_windows(
     actual = states[
       starts[:, None] + torch.arange(1, horizon + 1, device=states.device)
     ]
-    errors = prediction_errors(predicted, actual)
+    errors = error_fn(predicted, actual)
     finite = torch.isfinite(predicted).all(-1)
     for values in errors.values():
       finite &= torch.isfinite(values)

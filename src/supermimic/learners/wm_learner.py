@@ -36,6 +36,12 @@ class WorldModelLearnerCfg:
   nominal_error_joint_pos: float = 0.1
   nominal_error_joint_vel: float = 3.14
 
+  # CarryBox rigid-body channels.
+  nominal_error_box_pos: float = 0.01
+  nominal_error_box_ori: float = 0.02
+  nominal_error_box_lin_vel: float = 1.0
+  nominal_error_box_ang_vel: float = 3.14
+
   # Loss Weights — maxcoord representation
   nominal_error_body_pos: float = 0.05
   nominal_error_body_rot: float = 0.1

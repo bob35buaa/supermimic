@@ -66,6 +66,12 @@ def create_representation(
   if name == "gencoord":
     num_joints = infer_num_joints_from_state_dim(full_state_dim)
     rep: StateRepresentation = GenCoordRepresentation(num_joints, default_joint_pos)
+  elif name == "carrybox":
+    from supermimic.tasks.carrybox.representation import CarryBoxRepresentation
+
+    if full_state_dim != 84 or num_actions != 29:
+      raise ValueError("CarryBox requires the 84-state, 29-action G1 layout")
+    rep = CarryBoxRepresentation(29, default_joint_pos)
   elif name == "maxcoord":
     if full_state_dim % 13 != 0:
       raise ValueError(
@@ -74,7 +80,7 @@ def create_representation(
     rep = MaxCoordRepresentation(full_state_dim // 13, default_joint_pos)
   else:
     raise ValueError(
-      f"Unknown representation: {name}. Must be 'gencoord' or 'maxcoord'."
+      f"Unknown representation: {name}. Must be 'gencoord', 'carrybox' or 'maxcoord'."
     )
   rep.actor_obs_mode = actor_obs_mode
   if actor_obs_mode == "proprio":

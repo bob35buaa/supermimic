@@ -6,10 +6,12 @@ from tensordict import TensorDict
 
 @dataclass(frozen=True)
 class FieldSpec:
-  dim: int = 0  # 0 = scalar (no trailing axis); >0 = vector with trailing dim
+  dim: int | tuple[int, ...] = 0  # 0 = scalar; tuple supports empty context axes.
   dtype: torch.dtype = torch.float32
 
   def shape(self, num_envs: int, buffer_size: int) -> tuple[int, ...]:
+    if isinstance(self.dim, tuple):
+      return (num_envs, buffer_size, *self.dim)
     return (num_envs, buffer_size, self.dim) if self.dim else (num_envs, buffer_size)
 
 
