@@ -154,7 +154,10 @@ def test_terminal_capture_precedes_reset_and_is_counted_only_once():
   assert recorder.active.tolist() == [False, True]
 
 
-def test_real_cpu_clips_finish_without_counting_resampled_states(tmp_path, monkeypatch):
+@pytest.mark.parametrize("actor_obs,history_length", [("rep_state", 1), ("proprio", 10)])
+def test_real_cpu_clips_finish_without_counting_resampled_states(
+  tmp_path, monkeypatch, actor_obs, history_length
+):
   import mujoco
   import numpy as np
   from mjlab.asset_zoo.robots.unitree_g1.g1_constants import G1_XML
@@ -220,7 +223,11 @@ def test_real_cpu_clips_finish_without_counting_resampled_states(tmp_path, monke
     assert not recorder.active.any()
     assert (recorder.errors["root_position_m"] > 0).all()
     runner_cfg = SuperMimicRunnerCfg(
-      dynamics_hidden_dims=(16, 16), actor_hidden_dims=(16,), latent_dim=4
+      dynamics_hidden_dims=(16, 16),
+      actor_hidden_dims=(16,),
+      latent_dim=4,
+      actor_obs=actor_obs,
+      history_length=history_length,
     )
     wm = build_world_model(runner_cfg, env, "cpu")
     actor = build_actor(runner_cfg, wm, "cpu")
