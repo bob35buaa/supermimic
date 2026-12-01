@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import time
+from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
@@ -56,7 +57,12 @@ def carrybox_prediction_errors(predicted, actual):
   }
 
 
-def evaluate(cfg: EvaluateCarryBoxConfig) -> dict:
+def evaluate(
+  cfg: EvaluateCarryBoxConfig,
+  *,
+  prepare_sim: Callable[[ManagerBasedRlEnv], None] | None = None,
+  capture_pre: Callable[[ManagerBasedRlEnv], None] | None = None,
+) -> dict:
   checkpoint = Path(cfg.checkpoint).expanduser().resolve()
   saved = json.loads((checkpoint.parent / "config.json").read_text())
   runner_cfg = load_runner_cfg(saved)
@@ -103,6 +109,8 @@ def evaluate(cfg: EvaluateCarryBoxConfig) -> dict:
       env_cfg, device=device, render_mode="rgb_array" if cfg.video else None
     )
     stack.callback(base.close)
+    if prepare_sim is not None:
+      prepare_sim(base)
     env = RslRlVecEnvWrapper(base)
     wm = build_world_model(runner_cfg, env, device)
     wm.load_bundle(
@@ -140,6 +148,8 @@ def evaluate(cfg: EvaluateCarryBoxConfig) -> dict:
     for _ in range(int(lengths.max()) - 1):
       if not active.any():
         break
+      if capture_pre is not None:
+        capture_pre(base)
       pre_frames = command.time_steps.clone()
       if video_recorder is not None:
         video_recorder.frames = pre_frames
