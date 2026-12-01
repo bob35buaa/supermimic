@@ -16,6 +16,7 @@ from supermimic.runners.supermimic_runner import (
   build_actor,
   build_world_model,
 )
+from supermimic.scripts.diagnose_world_model import DiagnoseConfig, diagnose_file
 from supermimic.scripts.evaluate import (
   EvaluateConfig,
   EvaluationRecorder,
@@ -154,7 +155,9 @@ def test_terminal_capture_precedes_reset_and_is_counted_only_once():
   assert recorder.active.tolist() == [False, True]
 
 
-@pytest.mark.parametrize("actor_obs,history_length", [("rep_state", 1), ("proprio", 10)])
+@pytest.mark.parametrize(
+  "actor_obs,history_length", [("rep_state", 1), ("proprio", 10)]
+)
 def test_real_cpu_clips_finish_without_counting_resampled_states(
   tmp_path, monkeypatch, actor_obs, history_length
 ):
@@ -254,3 +257,53 @@ def test_real_cpu_clips_finish_without_counting_resampled_states(
   assert [row["maximum_return"] for row in result["clips"]] == pytest.approx([0.3, 0.5])
   assert (output / "summary.json").is_file()
   assert len(list(output.glob("clip_*.json"))) == 2
+  import supermimic.scripts.diagnose_world_model as diagnostic_module
+
+  loaded = {}
+
+  def capture_world_model(runner_cfg, env, device):
+    model = build_world_model(runner_cfg, env, device)
+    loaded["world_model"] = model
+    loaded["action_buffer"] = env.unwrapped.action_manager.action
+    return model
+
+  def capture_actor(runner_cfg, wm, device):
+    model = build_actor(runner_cfg, wm, device)
+    loaded["actor"] = model
+    return model
+
+  monkeypatch.setattr(diagnostic_module, "build_world_model", capture_world_model)
+  monkeypatch.setattr(diagnostic_module, "build_actor", capture_actor)
+  diagnostic = tmp_path / "diagnostic"
+  result = diagnose_file(
+    DiagnoseConfig(str(checkpoint), str(diagnostic), files[1], device="cpu"),
+    files[1],
+    diagnostic,
+  )
+  assert result["physical_steps"] == 5
+  assert result["stop_reason"] == "terminal"
+  assert result["terminal_reasons"] == ["motion_end"]
+  assert result["horizons"]["1"]["windows"] == 5
+  assert result["horizons"]["8"]["windows"] == 0
+  with np.load(diagnostic / "trajectories.npz") as trace:
+    assert trace["real_states"].shape == (6, 71)
+    assert trace["raw_actions"].shape == (5, 29)
+    np.testing.assert_array_equal(trace["target_frame_indices"], np.arange(1, 6))
+    np.testing.assert_array_equal(
+      trace["terminated"] | trace["truncated"], [False] * 4 + [True]
+    )
+    # Reset returns exactly to frame zero; the saved final state must be POST.
+    assert not np.allclose(trace["real_states"][-1], trace["real_states"][0])
+    assert np.any(trace["raw_actions"][-1] != 0)
+    assert not loaded["action_buffer"].any()
+  for model, saved_state in (
+    (loaded["actor"], torch.load(checkpoint / "actor.pt", weights_only=True)),
+    (
+      loaded["world_model"].dynamics,
+      torch.load(checkpoint / "world_model.pt", weights_only=True)["dynamics"],
+    ),
+  ):
+    assert not model.training
+    for name, value in model.state_dict().items():
+      if "normalizer" in name:
+        torch.testing.assert_close(value, saved_state[name], rtol=0, atol=0)
