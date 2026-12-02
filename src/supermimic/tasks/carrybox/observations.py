@@ -3,7 +3,13 @@
 from typing import Literal
 
 import torch
-from mjlab.utils.lab_api.math import quat_apply_inverse, subtract_frame_transforms
+from mjlab.utils.lab_api.math import (
+  quat_apply,
+  quat_apply_inverse,
+  quat_inv,
+  quat_mul,
+  subtract_frame_transforms,
+)
 
 from supermimic.representations import (
   NUM_GOAL_FRAMES,
@@ -29,10 +35,24 @@ def future_box_goal_dim(box_reference: BoxReference) -> int:
   return (NUM_GOAL_FRAMES - 1) * widths[box_reference]
 
 
-def box_goal(motion, frames, root_pos, root_quat, box_reference: BoxReference):
-  box_pos, box_quat = subtract_frame_transforms(
-    root_pos, root_quat, motion.box_pos_w[frames], motion.box_quat_w[frames]
+def box_goal(
+  motion,
+  frames,
+  root_pos,
+  root_quat,
+  box_reference: BoxReference,
+  *,
+  legacy_wm_position: bool = False,
+):
+  root_inverse = quat_inv(root_quat)
+  delta = motion.box_pos_w[frames] - root_pos
+  # The original imagined and simulator goals use different FP32 formulas.
+  box_pos = (
+    quat_apply_inverse(root_quat, delta)
+    if legacy_wm_position
+    else quat_apply(root_inverse, delta)
   )
+  box_quat = quat_mul(root_inverse, motion.box_quat_w[frames])
   current = torch.cat(
     [
       box_pos,
@@ -51,13 +71,10 @@ def box_goal(motion, frames, root_pos, root_quat, box_reference: BoxReference):
   )[:, 1:]
   root_pos = root_pos[:, None, :]
   root_quat = root_quat[:, None, :].expand(-1, indices.shape[1], -1)
-  target_pos = motion.box_pos_w[indices]
+  future_pos = quat_apply_inverse(root_quat, motion.box_pos_w[indices] - root_pos)
   if box_reference == "future_position":
-    future_pos = quat_apply_inverse(root_quat, target_pos - root_pos)
     return torch.cat([current, future_pos.flatten(start_dim=-2)], dim=-1)
-  future_pos, future_quat = subtract_frame_transforms(
-    root_pos, root_quat, target_pos, motion.box_quat_w[indices]
-  )
+  future_quat = quat_mul(quat_inv(root_quat), motion.box_quat_w[indices])
   return torch.cat(
     [
       current,

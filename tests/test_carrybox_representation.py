@@ -4,7 +4,14 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from mjlab.utils.lab_api.math import matrix_from_quat, quat_apply, quat_mul
+from mjlab.utils.lab_api.math import (
+  matrix_from_quat,
+  quat_apply,
+  quat_apply_inverse,
+  quat_inv,
+  quat_mul,
+  subtract_frame_transforms,
+)
 
 from supermimic.representations import extract_actor_goal, term_major_to_temporal
 from supermimic.tasks.carrybox.observations import carrybox_goal
@@ -18,6 +25,7 @@ from supermimic.tasks.carrybox.rewards import (
   carrybox_termination_errors,
   rotation_angle,
 )
+from supermimic.utils.helpers import quat_to_rot6d
 
 
 def states(batch=3):
@@ -245,6 +253,69 @@ def test_goal_clip_boundary_current_box_and_actor_extraction():
   assert (b[1, 590:617] == 5).all()
   assert (c[1, 590:599:3] == torch.tensor([3, 4, 5])).all()
   assert not torch.equal(c[1, 617:623], b[1, 617:623])
+
+
+def test_current_goals_keep_their_legacy_math_and_future_positions_match_bitwise():
+  rep = representation()
+  aux = states(2).float()[:, :7]
+  frames = torch.tensor([3, 24])
+  frame_state = states(62).float()
+  motion = SimpleNamespace(
+    motion_ends=torch.tensor([17, 62]),
+    joint_pos=frame_state[:, 7:36],
+    joint_vel=frame_state[:, 42:71],
+    root_pos_w=frame_state[:, :3],
+    root_quat_w=frame_state[:, 3:7],
+    box_pos_w=frame_state[:, 71:74],
+    box_quat_w=frame_state[:, 74:78],
+    contact_intent=torch.arange(62) % 2 == 0,
+  )
+  root_pos, root_quat = aux[:, :3], aux[:, 3:7]
+  target_pos, target_quat = motion.box_pos_w[frames], motion.box_quat_w[frames]
+  real_pos, real_quat = subtract_frame_transforms(
+    root_pos, root_quat, target_pos, target_quat
+  )
+  world_pos = quat_apply_inverse(root_quat, target_pos - root_pos)
+  world_quat = quat_mul(quat_inv(root_quat), target_quat)
+  intent = motion.contact_intent[frames, None].float()
+  expected_real = torch.cat([real_pos, quat_to_rot6d(real_quat), intent], dim=-1)
+  expected_world = torch.cat([world_pos, quat_to_rot6d(world_quat), intent], dim=-1)
+  command = SimpleNamespace(
+    cfg=SimpleNamespace(box_reference="current"),
+    motion=motion,
+    time_steps=frames,
+    robot_anchor_pos_w=root_pos,
+    robot_anchor_quat_w=root_quat,
+  )
+  env = SimpleNamespace(
+    command_manager=SimpleNamespace(get_term=lambda _: command),
+    scene=SimpleNamespace(env_origins=torch.zeros_like(root_pos)),
+  )
+  world_goals, real_goals = {}, {}
+  for mode in ("current", "future_position", "future_pose", "future_pose_contiguous"):
+    rep.box_reference = command.cfg.box_reference = mode
+    world_goals[mode], _ = rep.compute_wm_goal(motion, frames, aux)
+    real_goals[mode] = carrybox_goal(env)
+    assert torch.equal(world_goals[mode][:, 580:590], expected_world)
+    assert torch.equal(real_goals[mode][:, 580:590], expected_real)
+
+  for goals in (world_goals, real_goals):
+    g1 = goals["future_position"][:, 590:617]
+    g2 = goals["future_pose"][:, 590:617]
+    g3 = goals["future_pose_contiguous"][:, 590:617]
+    assert torch.equal(g1, g2)
+    assert torch.equal(g2[:, :3], g3[:, 12:15])  # Both reference PRE + 5.
+    for mode, stride in (("future_pose", 5), ("future_pose_contiguous", 1)):
+      future = (frames[:, None] + torch.arange(1, 10) * stride).minimum(
+        torch.tensor([[16], [61]])
+      )
+      _, prior_quat = subtract_frame_transforms(
+        root_pos[:, None, :],
+        root_quat[:, None, :].expand(-1, 9, -1),
+        motion.box_pos_w[future],
+        motion.box_quat_w[future],
+      )
+      assert torch.equal(goals[mode][:, 617:671], quat_to_rot6d(prior_quat).flatten(1))
 
 
 def test_prediction_gradient_and_box_loss_channels_are_finite():
