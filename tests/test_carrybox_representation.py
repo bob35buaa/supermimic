@@ -7,6 +7,7 @@ import torch
 from mjlab.utils.lab_api.math import matrix_from_quat, quat_apply, quat_mul
 
 from supermimic.representations import extract_actor_goal, term_major_to_temporal
+from supermimic.tasks.carrybox.observations import carrybox_goal
 from supermimic.tasks.carrybox.representation import CarryBoxRepresentation
 from supermimic.tasks.carrybox.rewards import (
   CARRYBOX_MAX_REWARD,
@@ -119,6 +120,17 @@ def test_actor_sensor_has_pose_but_no_privileged_box_velocity():
   assert rep.proprio_noise_bounds(29, "cpu").shape == (102,)
 
 
+def test_critic_velocity_ablation_keeps_robot_and_box_pose():
+  rep = representation()
+  state = rep.represent(states())
+  torch.testing.assert_close(rep.critic_state(state), state)
+  assert rep.critic_state_dim == 83
+  rep.critic_uses_box_velocity = False
+  assert rep.critic_state_dim == 77
+  torch.testing.assert_close(rep.critic_state(state), state[..., :-6])
+  assert state.shape[-1] == rep.rep_state_dim
+
+
 def test_sensor_history_keeps_box_pose_as_one_observation_term():
   rep = representation()
   temporal = torch.arange(2 * 3 * 102).reshape(2, 3, 102).float()
@@ -197,6 +209,42 @@ def test_goal_clip_boundary_current_box_and_actor_extraction():
   assert torch.all(human[1, 1:, :29] == 5)
   torch.testing.assert_close(wm[:, 580:583], motion.box_pos_w[[1, 2]])
   torch.testing.assert_close(wm[:, 589], torch.tensor([1.0, 0.0], dtype=torch.float64))
+
+  motion.box_quat_w[3] = torch.tensor([0.8, 0.0, 0.0, 0.6], dtype=aux.dtype)
+  command = SimpleNamespace(
+    cfg=SimpleNamespace(box_reference="current"),
+    motion=motion,
+    time_steps=torch.tensor([1, 2]),
+    robot_anchor_pos_w=aux[:, :3],
+    robot_anchor_quat_w=aux[:, 3:7],
+  )
+  env = SimpleNamespace(
+    command_manager=SimpleNamespace(get_term=lambda _: command),
+    scene=SimpleNamespace(env_origins=torch.zeros_like(aux[:, :3])),
+  )
+  simulated_goals = {}
+  for mode, extra in (
+    ("future_position", 27),
+    ("future_pose", 81),
+    ("future_pose_contiguous", 81),
+  ):
+    rep.box_reference = command.cfg.box_reference = mode
+    wm_goal, actor_goal = rep.compute_wm_goal(motion, command.time_steps, aux)
+    simulated_goals[mode] = wm_goal
+    assert actor_goal.shape == (2, 650 + extra)
+    torch.testing.assert_close(actor_goal, extract_actor_goal(wm_goal))
+    torch.testing.assert_close(wm_goal, carrybox_goal(env))
+    assert rep.critic_goal_dim(wm_goal.shape[-1]) == 680
+    torch.testing.assert_close(rep.critic_goal(wm_goal), wm)
+    torch.testing.assert_close(wm_goal[:, :590], wm[:, :590])
+    assert (wm_goal[0, 590:617] == 1).all()
+  a = simulated_goals["future_position"]
+  b = simulated_goals["future_pose"]
+  c = simulated_goals["future_pose_contiguous"]
+  torch.testing.assert_close(a[:, 590:617], b[:, 590:617])
+  assert (b[1, 590:617] == 5).all()
+  assert (c[1, 590:599:3] == torch.tensor([3, 4, 5])).all()
+  assert not torch.equal(c[1, 617:623], b[1, 617:623])
 
 
 def test_prediction_gradient_and_box_loss_channels_are_finite():

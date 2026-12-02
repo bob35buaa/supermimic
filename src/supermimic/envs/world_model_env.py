@@ -126,8 +126,11 @@ class WorldModelEnv:
     history = self._latest_sensor.unsqueeze(1)
     if self.history_length > 1:
       history = torch.cat([self._past_sensors, history], dim=1)
-    critic = torch.cat([self.rep_state, self._wm_goal_obs, self.sim_ctx], dim=-1)
+    critic = self._critic_observation()
     return build_actor_obs_td(self._task_goal_obs, history, critic)
+
+  def _critic_observation(self) -> torch.Tensor:
+    return torch.cat([self.rep_state, self._wm_goal_obs, self.sim_ctx], dim=-1)
 
   def _compute_term_prob(
     self,

@@ -61,6 +61,8 @@ class SuperMimicRunnerCfg:
   buffer_size: int = 1000
   representation: str = "gencoord"  # "gencoord" or "maxcoord"
   actor_obs: str = "rep_state"  # "rep_state" or "proprio"
+  carrybox_critic_box_velocity: bool = True
+  """Include the box linear and angular velocities in the CarryBox critic."""
   log_interval: int = 10
   save_interval: int = 1000
   history_length: int = 1
@@ -154,6 +156,8 @@ def build_world_model(
   ).to(device)
 
   representation.bind(env.unwrapped, sim_context)
+  if cfg.representation == "carrybox":
+    representation.critic_uses_box_velocity = cfg.carrybox_critic_box_velocity
 
   print(
     f"[INFO] Representation: {cfg.representation} "
@@ -513,8 +517,8 @@ class SuperMimicRunner:
     ):
       print(f"  {ts.name}: [{lo}, {hi}) — goal_dim={ts.goal_dim}")
     critic_input_dim = (
-      self._representation.rep_state_dim
-      + self._num_goals
+      self._representation.critic_state_dim
+      + self._representation.critic_goal_dim(self._num_goals)
       + self._sim_context.output_dim
     )
     critic = build_mlp(

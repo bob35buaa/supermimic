@@ -18,6 +18,11 @@ from supermimic.representations import (
   GOAL_REL_POS_DIM,
   GenCoordRepresentation,
 )
+from supermimic.tasks.carrybox.observations import (
+  BoxReference,
+  box_goal,
+  future_box_goal_dim,
+)
 from supermimic.tasks.carrybox.rewards import (
   CARRYBOX_REWARD_WEIGHTS,
   CARRYBOX_TERMINATION_THRESHOLDS,
@@ -42,6 +47,9 @@ class CarryBoxRepresentation(GenCoordRepresentation):
   geometry. The 41 predictions are velocity increments in the current root frame.
   """
 
+  box_reference: BoxReference = "current"
+  critic_uses_box_velocity = True
+
   LOSS_WEIGHT_CONFIG = {
     **GenCoordRepresentation.LOSS_WEIGHT_CONFIG,
     "box_pos": "nominal_error_box_pos",
@@ -61,6 +69,7 @@ class CarryBoxRepresentation(GenCoordRepresentation):
   def bind(self, env, sim_context) -> None:
     super().bind(env, sim_context)
     command = env.command_manager.get_term("motion")
+    self.box_reference = command.cfg.box_reference
     self._anchor_index = command.reward_anchor_index
     names = command.cfg.body_names
     self._ee_indices = [
@@ -189,32 +198,41 @@ class CarryBoxRepresentation(GenCoordRepresentation):
 
   def compute_wm_goal(self, motion, motion_times, aux_state):
     wm_goal, actor_goal = super().compute_wm_goal(motion, motion_times, aux_state)
-    target_pos = motion.box_pos_w[motion_times]
-    target_quat = motion.box_quat_w[motion_times]
-    root_pos, root_quat = aux_state[..., :3], aux_state[..., 3:7]
-    box_goal = torch.cat(
-      [
-        quat_apply_inverse(root_quat, target_pos - root_pos),
-        quat_to_rot6d(quat_mul(quat_inv(root_quat), target_quat)),
-        motion.contact_intent[motion_times]
-        .to(root_pos.dtype)
-        .reshape(*motion_times.shape, 1),
-      ],
-      dim=-1,
+    target = box_goal(
+      motion, motion_times, aux_state[..., :3], aux_state[..., 3:7], self.box_reference
     )
     # Keep the anchor tail intact for shared actor_goal_dim/extract_actor_goal.
     tail = GOAL_REL_POS_DIM + GOAL_REL_ORI_DIM
     return (
-      torch.cat([wm_goal[..., :-tail], box_goal, wm_goal[..., -tail:]], dim=-1),
+      torch.cat([wm_goal[..., :-tail], target, wm_goal[..., -tail:]], dim=-1),
       torch.cat(
         [
           actor_goal[..., :-GOAL_REL_ORI_DIM],
-          box_goal,
+          target,
           actor_goal[..., -GOAL_REL_ORI_DIM:],
         ],
         dim=-1,
       ),
     )
+
+  def critic_goal_dim(self, num_goals: int) -> int:
+    return num_goals - future_box_goal_dim(self.box_reference)
+
+  def critic_goal(self, goal: torch.Tensor) -> torch.Tensor:
+    extra = future_box_goal_dim(self.box_reference)
+    if extra == 0:
+      return goal
+    tail = GOAL_REL_POS_DIM + GOAL_REL_ORI_DIM
+    return torch.cat([goal[..., : -(tail + extra)], goal[..., -tail:]], dim=-1)
+
+  @property
+  def critic_state_dim(self) -> int:
+    return (
+      self.rep_state_dim if self.critic_uses_box_velocity else self.rep_state_dim - 6
+    )
+
+  def critic_state(self, state: torch.Tensor) -> torch.Tensor:
+    return state[..., : self.critic_state_dim]
 
   def reference_state(self, motion, motion_times, aux_state, rep_state):
     bodies = motion.body_state(motion_times)

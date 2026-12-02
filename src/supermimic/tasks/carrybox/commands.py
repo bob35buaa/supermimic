@@ -12,6 +12,7 @@ from mjlab.tasks.tracking.mdp.commands import (
   resolve_motion_file,
 )
 
+from .observations import BoxReference
 from .rewards import align_reference_bodies
 
 BOX_FIELDS = ("box_pos_w", "box_quat_w", "box_lin_vel_w", "box_ang_vel_w")
@@ -117,5 +118,7 @@ class CarryBoxMotionCommand(MotionCommand):
 
 @dataclass(kw_only=True)
 class CarryBoxMotionCommandCfg(MotionCommandCfg):
+  box_reference: BoxReference = "current"
+
   def build(self, env):
     return CarryBoxMotionCommand(self, env)
