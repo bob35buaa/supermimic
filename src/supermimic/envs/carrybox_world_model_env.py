@@ -28,17 +28,44 @@ class CarryBoxWorldModelEnv(WorldModelEnv):
       dynamics, representation, env, task_specs, history_length, termination_softness
     )
 
+  def reset(self, batch):
+    frames = batch["motion_time"]
+    ends = self.motion.motion_ends
+    self._reference_steps_left = (
+      ends[torch.searchsorted(ends, frames, right=True)] - frames
+    )
+    return super().reset(batch)
+
+  def step(self, actions):
+    self.reference_step_valid = self._reference_steps_left > 0
+    actions = torch.where(self.reference_step_valid.unsqueeze(-1), actions, 0.0)
+    obs, reward, term_prob = super().step(actions)
+    self._reference_steps_left = self._reference_steps_left - 1
+    # The final PRE still earns its transition reward, as in the native episode.
+    reward = torch.where(self.reference_step_valid, reward, 0.0)
+    term_prob = torch.where(self._reference_steps_left <= 0, 1.0, term_prob)
+    return obs, reward, term_prob
+
   def _transition(self, actions):
     if self._contact_reward is None:
-      return super()._transition(actions)
-    mode, weight = self._contact_reward
-    aux, rep, logits = self.dynamics.forward_with_contact(
-      self.rep_state, actions, self.aux_state, self.sim_ctx
+      aux, rep, bonus = super()._transition(actions)
+    else:
+      mode, weight = self._contact_reward
+      aux, rep, logits = self.dynamics.forward_with_contact(
+        self.rep_state, actions, self.aux_state, self.sim_ctx
+      )
+      probability = logits.softmax(dim=-1)
+      intent = self.motion.contact_intent[self.motion_times]
+      score = contact_consistency(
+        probability[..., 3], probability[..., 0], intent, mode
+      )
+      bonus = score * (self.representation.dt * weight)
+    active = self.reference_step_valid.unsqueeze(-1)
+    return (
+      torch.where(active, aux, self.aux_state),
+      torch.where(active, rep, self.rep_state),
+      bonus,
     )
-    probability = logits.softmax(dim=-1)
-    intent = self.motion.contact_intent[self.motion_times]
-    score = contact_consistency(probability[..., 3], probability[..., 0], intent, mode)
-    return aux, rep, score * (self.representation.dt * weight)
 
   def _critic_observation(self) -> torch.Tensor:
     return torch.cat(

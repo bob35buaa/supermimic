@@ -67,12 +67,12 @@ class _ControlledDynamics(nn.Module):
     return aux, rep, self.contact_head(action)
 
 
-def _imagination(dynamics, mode, weight):
+def _imagination(dynamics, mode, weight, *, ends=(3,), starts=(0, 1)):
   batch = 2
   data = torch.zeros(batch, 1)
   motion = SimpleNamespace(
-    contact_intent=torch.tensor([False, True, False]),
-    motion_ends=torch.tensor([3]),
+    contact_intent=torch.tensor([False, True] + [False] * (ends[-1] - 2)),
+    motion_ends=torch.tensor(ends),
     body_state=lambda *_: (data, data),
   )
   representation = SimpleNamespace(
@@ -114,7 +114,7 @@ def _imagination(dynamics, mode, weight):
         "state": data,
         "prev_action": data,
         "sim_ctx": data,
-        "motion_time": torch.arange(batch),
+        "motion_time": torch.tensor(starts),
         "contact_forces": torch.full((batch, 12), torch.nan),
       },
       batch_size=[batch],
@@ -152,3 +152,25 @@ def test_default_reward_keeps_state_path_and_optional_reward_requires_head():
   assert dynamics.state_calls == 1 and dynamics.with_contact_calls == 0
   with pytest.raises(ValueError, match="requires a C0 contact head"):
     _imagination(dynamics, "strict", 0.5)
+
+
+def test_imagination_scores_each_final_pre_once_and_never_steps_into_the_next_clip():
+  class MovingDynamics(_ControlledDynamics):
+    def forward(self, rep, action, aux, ctx):
+      return aux + action, rep + action
+
+  env, _ = _imagination(MovingDynamics(), "off", 0.0, ends=(3, 7), starts=(2, 4))
+  for index, (valid, done, frames, state) in enumerate(
+    [
+      ([True, True], [1.0, 0.0], [2, 5], [1.0, 1.0]),
+      ([False, True], [1.0, 0.0], [2, 6], [1.0, 2.0]),
+      ([False, True], [1.0, 1.0], [2, 6], [1.0, 3.0]),
+      ([False, False], [1.0, 1.0], [2, 6], [1.0, 3.0]),
+    ]
+  ):
+    _, reward, term = env.step(torch.ones(2, 1))
+    assert env.reference_step_valid.tolist() == valid, index
+    assert env.motion_times.tolist() == frames
+    torch.testing.assert_close(reward, torch.tensor(valid) * 0.04)
+    torch.testing.assert_close(term, torch.tensor(done))
+    torch.testing.assert_close(env.rep_state[:, 0], torch.tensor(state))

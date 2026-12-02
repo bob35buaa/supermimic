@@ -104,3 +104,40 @@ def test_gae_returns_discount_by_soft_done():
   )
 
   assert torch.allclose(returns, torch.tensor([[1.495], [1.0]]))
+
+
+def test_critic_update_ignores_rows_after_a_reference_ends():
+  def fit(padding):
+    critic = nn.Linear(1, 1, bias=False)
+    with torch.no_grad():
+      critic.weight.fill_(0.1)
+    learner = ActorCriticPolicyLearner(
+      _DummyActor(), critic, _TwoStepEnv(), ActorCriticPolicyLearnerCfg()
+    )
+    rollout = [
+      TensorDict(
+        {
+          "critic": torch.ones(2, 1),
+          "reward": torch.ones(2),
+          "done": torch.tensor([1.0, 0.0]),
+          "reference_valid": torch.tensor([True, True]),
+        },
+        [2],
+      ),
+      TensorDict(
+        {
+          "critic": torch.tensor([[padding], [2.0]]),
+          "reward": torch.tensor([padding, 2.0]),
+          "done": torch.ones(2),
+          "reference_valid": torch.tensor([False, True]),
+        },
+        [2],
+      ),
+    ]
+    torch.manual_seed(0)
+    stats = learner._fit_critic(rollout, TensorDict({"critic": torch.zeros(2, 1)}, [2]))
+    return critic.weight.detach(), stats["value_function"]
+
+  control = fit(0.0)
+  for plain, perturbed in zip(control, fit(float("nan")), strict=True):
+    torch.testing.assert_close(plain, perturbed, rtol=0, atol=0)

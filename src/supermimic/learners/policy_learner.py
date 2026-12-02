@@ -107,9 +107,14 @@ class BpttPolicyLearner:
         actions = self._rollout_actor(obs).float()
       next_obs, reward, term_prob = self.wm_env.step(actions)
       step = {"critic": obs["critic"], "reward": reward, "done": term_prob}
+      aux = getattr(self.actor, "auxiliary_loss", lambda: 0.0)()
+      reference_valid = getattr(self.wm_env, "reference_step_valid", None)
+      if reference_valid is not None:
+        step["reference_valid"] = reference_valid
+        aux = torch.where(reference_valid, aux, 0.0)
       rollout.append(TensorDict(step, batch_size=reward.shape).detach())
       ret = ret + cfg.gamma**t * survival * reward
-      aux_loss = aux_loss + getattr(self.actor, "auxiliary_loss", lambda: 0.0)()
+      aux_loss = aux_loss + aux
       if cfg.survival_masking:
         survival = survival * (1 - term_prob)
       obs = next_obs
@@ -168,30 +173,56 @@ class ActorCriticPolicyLearner(BpttPolicyLearner):
     self.critic.requires_grad_(False)
     value = self.critic(obs["critic"]).clamp(max=self._v_max).squeeze(-1)
     alive = survival if self.cfg.survival_masking else 1.0 - term_prob
+    if getattr(self.wm_env, "reference_step_valid", None) is not None:
+      value = torch.where(alive > 0.0, value, 0.0)
     return self.cfg.gamma**self.cfg.horizon * value * alive
 
   def _fit_critic(
     self, rollout: list[TensorDict], last_obs: TensorDict
   ) -> dict[str, torch.Tensor]:
     steps = torch.stack(rollout)
+    reference_valid = steps.get("reference_valid", None)
+    obs = steps["critic"]
+    rewards = steps["reward"].unsqueeze(-1)
+    if reference_valid is not None:
+      mask = reference_valid.unsqueeze(-1)
+      obs = torch.where(mask, obs, 0.0)
+      rewards = torch.where(mask, rewards, 0.0)
     with torch.no_grad():
-      values = self.critic(steps["critic"])
+      values = self.critic(obs)
       last_value = self.critic(last_obs["critic"])
+      if reference_valid is not None:
+        last_value = torch.where(steps["done"][-1].unsqueeze(-1) < 1.0, last_value, 0.0)
     returns = gae_returns(
       values,
       last_value,
-      steps["reward"].unsqueeze(-1),
+      rewards,
       steps["done"].unsqueeze(-1),
       self.cfg.gamma,
       self.cfg.lam,
     ).clamp(max=self._v_max)
-    obs, returns = steps["critic"].flatten(0, 1), returns.flatten(0, 1)
-    perm = torch.randperm(len(returns) // 4 * 4, device=returns.device)
+    obs, returns = obs.flatten(0, 1), returns.flatten(0, 1)
+    if reference_valid is None:
+      perm = torch.randperm(len(returns) // 4 * 4, device=returns.device).view(4, -1)
+    else:
+      batches = min(4, steps.batch_size[1])
+      count = len(returns) // batches * batches
+      # Each imagination start contributes a valid first transition. Reserve one
+      # for each minibatch so momentum never advances on padding alone.
+      first = torch.arange(batches, device=returns.device).unsqueeze(-1)
+      others = torch.randperm(count - batches, device=returns.device) + batches
+      perm = torch.cat((first, others.view(batches, -1)), dim=-1)
+      reference_valid = reference_valid.flatten(0, 1)
     self.critic.requires_grad_(True)
     losses = []
     for _ in range(5):
-      for idx in perm.view(4, -1):
-        loss = (returns[idx] - self.critic(obs[idx])).pow(2).mean()
+      for idx in perm:
+        error = (returns[idx] - self.critic(obs[idx])).square()
+        if reference_valid is None:
+          loss = error.mean()
+        else:
+          valid = reference_valid[idx].unsqueeze(-1)
+          loss = torch.where(valid, error, 0.0).sum() / valid.sum().clamp_min(1)
         _optimize_step(
           self.critic_optimizers, loss, self.critic.parameters(), max_norm=1.0
         )
