@@ -26,6 +26,10 @@ from supermimic.runners.supermimic_runner import build_actor, build_world_model
 from supermimic.scripts.diagnose_world_model import predict_windows, prediction_errors
 from supermimic.scripts.evaluate import EvaluationRecorder, MotionPolicy, reset_clips
 from supermimic.scripts.train_utils import setup_device
+from supermimic.tasks.carrybox.rewards import (
+  CARRYBOX_MAX_REWARD,
+  CARRYBOX_REWARD_WEIGHTS,
+)
 from supermimic.tasks.carrybox.scoring import score_episode
 
 
@@ -157,6 +161,28 @@ def evaluate(
     states = [[initial[i].clone()] for i in range(len(files))]
     actions, forces, frames = ([[] for _ in files] for _ in range(3))
     returns = np.zeros(len(files))
+    bonus_weights = {
+      name: term.weight
+      for name, term in env_cfg.rewards.items()
+      if name not in CARRYBOX_REWARD_WEIGHTS and term.weight != 0
+    }
+    common_columns = []
+    common_returns = None
+    if bonus_weights:
+      if {
+        name: term.weight
+        for name, term in env_cfg.rewards.items()
+        if name in CARRYBOX_REWARD_WEIGHTS
+      } != CARRYBOX_REWARD_WEIGHTS:
+        raise ValueError(
+          "Shared CarryBox return requires the original M0 reward weights"
+        )
+      common_columns = [
+        i
+        for i, name in enumerate(base.reward_manager.active_terms)
+        if name in CARRYBOX_REWARD_WEIGHTS
+      ]
+      common_returns = np.zeros(len(files))
     reasons = [[] for _ in files]
     failed = [False] * len(files)
     video_recorder = None
@@ -183,6 +209,11 @@ def evaluate(
         raise FloatingPointError("Non-finite CarryBox actor action")
       action[~active] = 0
       _, reward, done, _ = env.step(action)
+      if common_returns is not None:
+        common_step_rewards = base.reward_manager.term_rewards[:, common_columns].sum(
+          -1
+        )
+        common_returns += (common_step_rewards * active).cpu().numpy()
       physical_steps += env.num_envs
       for i in active.nonzero().flatten().tolist():
         post = recorder.post_state[i].clone()
@@ -231,6 +262,12 @@ def evaluate(
         raw_return=float(returns[i]),
         normalized_return=float(returns[i] / ((int(lengths[i]) - 1) * ceiling)),
       )
+      if common_returns is not None:
+        row["common_raw_return"] = float(common_returns[i])
+        row["common_normalized_return"] = float(
+          common_returns[i]
+          / ((int(lengths[i]) - 1) * base.step_dt * CARRYBOX_MAX_REWARD)
+        )
       pos_error = (state[1:, 71:74] - motion.box_pos_w[target_frames]).norm(dim=-1)
       ori_error = quat_error_magnitude(
         state[1:, 74:78], motion.box_quat_w[target_frames]
@@ -280,6 +317,11 @@ def evaluate(
       ),
       "video": "rollout.mp4" if cfg.video else None,
     }
+    if common_returns is not None:
+      result["added_reward_weights"] = bonus_weights
+      result["macro_common_normalized_return"] = sum(
+        row["common_normalized_return"] for row in rows
+      ) / len(rows)
     (output / "summary.json").write_text(json.dumps(result, indent=2) + "\n")
     print(
       json.dumps(
