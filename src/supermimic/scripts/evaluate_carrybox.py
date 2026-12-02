@@ -19,6 +19,7 @@ from mjlab.managers import RecorderTermCfg
 from mjlab.rl import RslRlVecEnvWrapper
 from mjlab.tasks.tracking.mdp.commands import resolve_motion_file
 from mjlab.utils.lab_api.math import quat_error_magnitude
+from tensordict import TensorDict
 
 from supermimic.runners.run_config import check_representation_matches, load_runner_cfg
 from supermimic.runners.supermimic_runner import build_actor, build_world_model
@@ -62,13 +63,23 @@ def evaluate(
   *,
   prepare_sim: Callable[[ManagerBasedRlEnv], None] | None = None,
   capture_pre: Callable[[ManagerBasedRlEnv], None] | None = None,
+  make_action_policy: Callable[
+    [ManagerBasedRlEnv],
+    tuple[RslRlVecEnvWrapper, Callable[[TensorDict], torch.Tensor]],
+  ]
+  | None = None,
 ) -> dict:
+  """Score either the official model or an action policy using the saved env config."""
   checkpoint = Path(cfg.checkpoint).expanduser().resolve()
-  saved = json.loads((checkpoint.parent / "config.json").read_text())
-  runner_cfg = load_runner_cfg(saved)
-  check_representation_matches(saved["task_id"], runner_cfg.representation)
-  if runner_cfg.representation != "carrybox":
-    raise ValueError("This evaluator requires a CarryBox checkpoint")
+  runner_cfg = None
+  if make_action_policy is None:
+    saved = json.loads((checkpoint.parent / "config.json").read_text())
+    runner_cfg = load_runner_cfg(saved)
+    check_representation_matches(saved["task_id"], runner_cfg.representation)
+    if runner_cfg.representation != "carrybox":
+      raise ValueError("This evaluator requires a CarryBox checkpoint")
+  elif cfg.diagnose:
+    raise ValueError("World-model diagnostics require the official CarryBox checkpoint")
   source = cfg.motion_file
   files = resolve_motion_file(
     [path.strip() for path in source.split(",")] if "," in source else source
@@ -111,22 +122,36 @@ def evaluate(
     stack.callback(base.close)
     if prepare_sim is not None:
       prepare_sim(base)
-    env = RslRlVecEnvWrapper(base)
-    wm = build_world_model(runner_cfg, env, device)
-    wm.load_bundle(
-      torch.load(checkpoint / "world_model.pt", map_location=device, weights_only=True)
-    )
-    wm.dynamics.eval()
-    actor = build_actor(runner_cfg, wm, device)
-    actor.load_state_dict(
-      torch.load(checkpoint / "actor.pt", map_location=device, weights_only=True)
-    )
-    actor.eval()
-    lengths = reset_clips(env)
+    wm = sim_ctx = None
+    if runner_cfg is not None:
+      env = RslRlVecEnvWrapper(base)
+      wm = build_world_model(runner_cfg, env, device)
+      wm.load_bundle(
+        torch.load(
+          checkpoint / "world_model.pt", map_location=device, weights_only=True
+        )
+      )
+      wm.dynamics.eval()
+      actor = build_actor(runner_cfg, wm, device)
+      actor.load_state_dict(
+        torch.load(checkpoint / "actor.pt", map_location=device, weights_only=True)
+      )
+      actor.eval()
+      lengths = reset_clips(env)
+      motion_policy = MotionPolicy(actor, wm, env)
+      sim_ctx = motion_policy.sim_ctx
+
+      def act_official(obs: TensorDict) -> torch.Tensor:
+        return actor(motion_policy.observation(obs))
+
+      act: Callable[[TensorDict], torch.Tensor] = act_official
+    else:
+      assert make_action_policy is not None
+      env, act = make_action_policy(base)
+      lengths = reset_clips(env)
     command = base.command_manager.get_term("motion")
     motion = command.motion
     recorder = base.recorder_manager.get_term("carrybox_transition")
-    policy = MotionPolicy(actor, wm, env)
     active = torch.ones(len(files), dtype=torch.bool, device=device)
     initial = env.get_observations()["full_state"].clone()
     states = [[initial[i].clone()] for i in range(len(files))]
@@ -153,7 +178,7 @@ def evaluate(
       pre_frames = command.time_steps.clone()
       if video_recorder is not None:
         video_recorder.frames = pre_frames
-      action = actor(policy.observation(env.get_observations()))
+      action = act(env.get_observations())
       if not torch.isfinite(action).all():
         raise FloatingPointError("Non-finite CarryBox actor action")
       action[~active] = 0
@@ -221,12 +246,13 @@ def evaluate(
         "reference_box_quat_w": motion.box_quat_w[target_frames].cpu().numpy(),
       }
       if cfg.diagnose:
+        assert wm is not None and sim_ctx is not None
         count = min(len(action), 256)
         forecasts, diagnostic = predict_windows(
           wm,
           state[: count + 1],
           action[:count],
-          policy.sim_ctx[i : i + 1],
+          sim_ctx[i : i + 1],
           horizons=(1, 7, 32),
           error_fn=carrybox_prediction_errors,
         )
@@ -247,7 +273,11 @@ def evaluate(
       "physical_transitions": physical_steps,
       "scored_transitions": sum(row["steps"] for row in rows),
       "total_seconds": time.perf_counter() - start,
-      "protocol": "M0 fixed physics, deterministic actor, state0/target1, original task goal, 1s final hold",
+      "protocol": (
+        "M0 fixed physics, deterministic actor, state0/target1, original task goal, 1s final hold"
+        if make_action_policy is None
+        else "M0 fixed physics, supplied deterministic actor, state0/target1, original task goal, 1s final hold"
+      ),
       "video": "rollout.mp4" if cfg.video else None,
     }
     (output / "summary.json").write_text(json.dumps(result, indent=2) + "\n")
