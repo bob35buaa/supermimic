@@ -29,7 +29,12 @@ from mjlab.rl.exporter_utils import attach_metadata_to_onnx, get_base_metadata
 from mjlab.tasks.tracking.mdp import MotionCommand
 
 from supermimic.models import MultiEncoderAE
-from supermimic.representations import term_major_to_temporal
+from supermimic.representations import (
+  GOAL_FRAME_STRIDE,
+  GOAL_REL_ORI_DIM,
+  NUM_GOAL_FRAMES,
+  term_major_to_temporal,
+)
 
 
 def _export_onnx(
@@ -304,33 +309,45 @@ def export_actor_as_onnx(
   Returns the list of file paths produced. Unknown task names are skipped
   with a warning rather than erroring.
   """
-  motion = env.command_manager.get_term("motion").motion
+  motion_term = env.command_manager.get_term("motion")
+  motion = motion_term.motion
   if hasattr(motion, "box_pos_w"):
     wrapper = _SingleEncoderOnnx(actor, "motion", term_widths)
-    onnx_path = _export_module(
-      wrapper,
-      (torch.zeros(1, wrapper.input_size),),
-      ["obs"],
-      ["actions"],
-      path,
-      "policy_motion.onnx",
-    )
+    window = f"{NUM_GOAL_FRAMES}_stride{GOAL_FRAME_STRIDE}"
+    goal_names = [
+      f"joint_pos_vel_{window}",
+      "current_box_target_pos_b",
+      "current_box_target_rot6d_b",
+      "current_contact_intent",
+    ]
+    goal_widths = [2 * NUM_GOAL_FRAMES * motion.joint_pos.shape[-1], 3, 6, 1]
+    box_reference = motion_term.cfg.box_reference
+    if box_reference != "current":
+      stride = 1 if box_reference == "future_pose_contiguous" else GOAL_FRAME_STRIDE
+      future_frames = NUM_GOAL_FRAMES - 1
+      future_window = f"{future_frames}_stride{stride}"
+      goal_names.append(f"future_box_target_pos_{future_window}_b")
+      goal_widths.append(3 * future_frames)
+      if box_reference != "future_position":
+        goal_names.append(f"future_box_target_rot6d_{future_window}_b")
+        goal_widths.append(6 * future_frames)
+    goal_names.append(f"anchor_rot6d_{window}_b")
+    goal_widths.append(GOAL_REL_ORI_DIM)
+    if sum(goal_widths) != wrapper.goal_dim:
+      raise ValueError(
+        f"CarryBox {box_reference} metadata describes {sum(goal_widths)} goal values "
+        f"but the actor expects {wrapper.goal_dim}"
+      )
     metadata = get_base_metadata(env, run_name)
     sensor_names = list(metadata["observation_names"])
     history_lengths = [actor.history_length] * len(sensor_names) + [1]
     metadata.update(
-      task="CarryBox-M0",
+      task="CarryBox-M0" if box_reference == "current" else "CarryBox",
       input_layout="term-major sensor history, then actor goal",
       sensor_term_widths=term_widths,
       sensor_history_length=actor.history_length,
-      goal_names=[
-        "joint_pos_vel_10_stride5",
-        "current_box_target_pos_b",
-        "current_box_target_rot6d_b",
-        "current_contact_intent",
-        "anchor_rot6d_10_stride5_b",
-      ],
-      goal_widths=[580, 3, 6, 1, 60],
+      goal_names=goal_names,
+      goal_widths=goal_widths,
       observation_names=sensor_names + ["motion_goal"],
       observation_history_lengths=history_lengths,
       observation_terms_history_length=history_lengths,
@@ -339,8 +356,22 @@ def export_actor_as_onnx(
       + [[float("-inf"), float("inf")]],
       observation_terms_flatten_history_dim=list(
         metadata["observation_terms_flatten_history_dim"]
-      ) + [True],
+      )
+      + [True],
       box_pose_frame="pelvis link; relative position and rot6d",
+    )
+    if box_reference != "current":
+      metadata["box_reference"] = box_reference
+      metadata["future_box_frame_offsets"] = list(
+        range(stride, NUM_GOAL_FRAMES * stride, stride)
+      )
+    onnx_path = _export_module(
+      wrapper,
+      (torch.zeros(1, wrapper.input_size),),
+      ["obs"],
+      ["actions"],
+      path,
+      "policy_motion.onnx",
     )
     attach_metadata_to_onnx(onnx_path, metadata)
     return [onnx_path]
