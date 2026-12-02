@@ -7,8 +7,6 @@ import torch
 from mjlab.utils.lab_api.math import (
   matrix_from_quat,
   quat_apply,
-  quat_apply_inverse,
-  quat_inv,
   quat_mul,
   subtract_frame_transforms,
 )
@@ -255,7 +253,7 @@ def test_goal_clip_boundary_current_box_and_actor_extraction():
   assert not torch.equal(c[1, 617:623], b[1, 617:623])
 
 
-def test_current_goals_keep_their_legacy_math_and_future_positions_match_bitwise():
+def test_goals_match_archived_deadline_m0_and_future_positions_match_bitwise():
   rep = representation()
   aux = states(2).float()[:, :7]
   frames = torch.tensor([3, 24])
@@ -275,11 +273,8 @@ def test_current_goals_keep_their_legacy_math_and_future_positions_match_bitwise
   real_pos, real_quat = subtract_frame_transforms(
     root_pos, root_quat, target_pos, target_quat
   )
-  world_pos = quat_apply_inverse(root_quat, target_pos - root_pos)
-  world_quat = quat_mul(quat_inv(root_quat), target_quat)
   intent = motion.contact_intent[frames, None].float()
   expected_real = torch.cat([real_pos, quat_to_rot6d(real_quat), intent], dim=-1)
-  expected_world = torch.cat([world_pos, quat_to_rot6d(world_quat), intent], dim=-1)
   command = SimpleNamespace(
     cfg=SimpleNamespace(box_reference="current"),
     motion=motion,
@@ -296,7 +291,7 @@ def test_current_goals_keep_their_legacy_math_and_future_positions_match_bitwise
     rep.box_reference = command.cfg.box_reference = mode
     world_goals[mode], _ = rep.compute_wm_goal(motion, frames, aux)
     real_goals[mode] = carrybox_goal(env)
-    assert torch.equal(world_goals[mode][:, 580:590], expected_world)
+    assert torch.equal(world_goals[mode][:, 580:590], expected_real)
     assert torch.equal(real_goals[mode][:, 580:590], expected_real)
 
   for goals in (world_goals, real_goals):

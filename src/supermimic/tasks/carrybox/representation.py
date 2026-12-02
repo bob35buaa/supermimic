@@ -224,12 +224,7 @@ class CarryBoxRepresentation(GenCoordRepresentation):
   def compute_wm_goal(self, motion, motion_times, aux_state):
     wm_goal, actor_goal = super().compute_wm_goal(motion, motion_times, aux_state)
     target = box_goal(
-      motion,
-      motion_times,
-      aux_state[..., :3],
-      aux_state[..., 3:7],
-      self.box_reference,
-      legacy_wm_position=True,
+      motion, motion_times, aux_state[..., :3], aux_state[..., 3:7], self.box_reference
     )
     # Keep the anchor tail intact for shared actor_goal_dim/extract_actor_goal.
     tail = GOAL_REL_POS_DIM + GOAL_REL_ORI_DIM

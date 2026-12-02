@@ -4,7 +4,6 @@ from typing import Literal
 
 import torch
 from mjlab.utils.lab_api.math import (
-  quat_apply,
   quat_apply_inverse,
   quat_inv,
   quat_mul,
@@ -35,24 +34,11 @@ def future_box_goal_dim(box_reference: BoxReference) -> int:
   return (NUM_GOAL_FRAMES - 1) * widths[box_reference]
 
 
-def box_goal(
-  motion,
-  frames,
-  root_pos,
-  root_quat,
-  box_reference: BoxReference,
-  *,
-  legacy_wm_position: bool = False,
-):
-  root_inverse = quat_inv(root_quat)
-  delta = motion.box_pos_w[frames] - root_pos
-  # The original imagined and simulator goals use different FP32 formulas.
-  box_pos = (
-    quat_apply_inverse(root_quat, delta)
-    if legacy_wm_position
-    else quat_apply(root_inverse, delta)
+def box_goal(motion, frames, root_pos, root_quat, box_reference: BoxReference):
+  # Match the archived 7fff2b9 M0 with the reference-deadline repair.
+  box_pos, box_quat = subtract_frame_transforms(
+    root_pos, root_quat, motion.box_pos_w[frames], motion.box_quat_w[frames]
   )
-  box_quat = quat_mul(root_inverse, motion.box_quat_w[frames])
   current = torch.cat(
     [
       box_pos,
