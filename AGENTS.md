@@ -1,4 +1,4 @@
-Read and follow the workspace rules in `../../AGENT.md`.
+Read and follow the workspace rules in `../../AGENTS.md`.
 
 Use the isolated environment: `source ../../scripts/official_env.sh`, then
 `uv run --frozen ...`. Keep upstream's two-space Python style. The sibling
