@@ -127,6 +127,9 @@ def build_world_model(
     raise RuntimeError(
       "history_length > 1 requires actor_obs='proprio' (--runner.actor-obs proprio)"
     )
+  predict_contacts = cfg.wm.contact_loss_coef > 0
+  if predict_contacts and cfg.representation != "carrybox":
+    raise ValueError("Contact supervision requires the CarryBox representation")
 
   obs, _ = env.reset()
   num_full_state, num_goals = unpack_obs_dims(obs)
@@ -173,6 +176,7 @@ def build_world_model(
     action_scale,
     action_offset,
     hidden_dims=cfg.dynamics_hidden_dims,
+    predict_contacts=predict_contacts,
   ).to(device)
 
   return WorldModel(

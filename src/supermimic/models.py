@@ -59,6 +59,8 @@ class Dynamics(nn.Module):
     action_scale: torch.Tensor,
     action_offset: torch.Tensor,
     hidden_dims: tuple[int, ...],
+    *,
+    predict_contacts: bool = False,
   ):
     super().__init__()
 
@@ -73,11 +75,13 @@ class Dynamics(nn.Module):
     self.state_normalizer = _CudaGraphNormalization(self.num_rep_state)
     self.action_normalizer = _CudaGraphNormalization(num_actions)
 
-    self.mlp = build_mlp(
-      self.num_rep_state + num_actions + sim_ctx_dim,
-      hidden_dims,
-      output_dim=representation.prediction_dim,
-    )
+    input_dim = self.num_rep_state + num_actions + sim_ctx_dim
+    self.mlp = build_mlp(input_dim, hidden_dims, representation.prediction_dim)
+    self.contact_head: nn.Linear | None = None
+    if predict_contacts:
+      # Preserve the random stream used to initialize the actor and critic.
+      with torch.random.fork_rng(devices=[]):
+        self.contact_head = nn.Linear(hidden_dims[-1] if hidden_dims else input_dim, 4)
 
   def proc(self, action: torch.Tensor) -> torch.Tensor:
     """Map raw policy output to proc joint commands: ``action * scale + offset``."""
@@ -90,12 +94,38 @@ class Dynamics(nn.Module):
     aux_state: torch.Tensor,
     sim_ctx: torch.Tensor,
   ) -> tuple[torch.Tensor, torch.Tensor]:
-    state_norm = self.state_normalizer(rep_state)
-    action_norm = self.action_normalizer(self.proc(action))
-    x = torch.cat([state_norm, action_norm, sim_ctx], dim=-1)
+    x = self._normalized_input(rep_state, action, sim_ctx)
     with torch.autocast("cuda", torch.bfloat16, enabled=x.is_cuda):
       prediction = self.mlp(x).float()
     return self._apply_prediction(aux_state, rep_state, prediction, self.dt)
+
+  def forward_with_contact(
+    self,
+    rep_state: torch.Tensor,
+    action: torch.Tensor,
+    aux_state: torch.Tensor,
+    sim_ctx: torch.Tensor,
+  ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Return state predictions and four logits for the same control interval."""
+    if self.contact_head is None:
+      raise RuntimeError("Contact prediction is disabled")
+    hidden = self._normalized_input(rep_state, action, sim_ctx)
+    with torch.autocast("cuda", torch.bfloat16, enabled=hidden.is_cuda):
+      for index in range(len(self.mlp) - 1):
+        hidden = self.mlp[index](hidden)
+      prediction = self.mlp[-1](hidden).float()
+      logits = self.contact_head(hidden).float()
+    next_aux, next_rep = self._apply_prediction(
+      aux_state, rep_state, prediction, self.dt
+    )
+    return next_aux, next_rep, logits
+
+  def _normalized_input(
+    self, rep_state: torch.Tensor, action: torch.Tensor, sim_ctx: torch.Tensor
+  ) -> torch.Tensor:
+    state_norm = self.state_normalizer(rep_state)
+    action_norm = self.action_normalizer(self.proc(action))
+    return torch.cat([state_norm, action_norm, sim_ctx], dim=-1)
 
   def normalizers(self) -> list[_CudaGraphNormalization]:
     return [self.state_normalizer, self.action_normalizer]

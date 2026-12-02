@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -48,6 +49,13 @@ class WorldModelLearnerCfg:
   nominal_error_body_vel: float = 1.0
   nominal_error_body_avel: float = 3.14
 
+  contact_loss_coef: float = 0.0
+  """CarryBox cross-entropy weight for measured hand contact. Zero disables it."""
+
+  def __post_init__(self) -> None:
+    if not math.isfinite(self.contact_loss_coef) or self.contact_loss_coef < 0:
+      raise ValueError("contact_loss_coef must be finite and nonnegative")
+
 
 class WorldModelLearner:
   """Trainer for World Model (Supervised)."""
@@ -63,6 +71,9 @@ class WorldModelLearner:
     self.representation = representation
     self.cfg = cfg
     self.device = device
+    self._learn_contact = cfg.contact_loss_coef > 0
+    if self._learn_contact and dynamics.contact_head is None:
+      raise ValueError("Contact supervision requires a contact prediction head")
 
     self._all_params = list(dynamics.parameters())
     self.optimizers = build_optimizers([dynamics], self.cfg.lr, device=self.device)
@@ -108,7 +119,10 @@ class WorldModelLearner:
     self.dynamics.train()
     for p in self._all_params:
       p.requires_grad_(True)
-    batches = torch.stack([td.select("state", "action", "sim_ctx") for td in data])
+    keys = ["state", "action", "sim_ctx"]
+    if self._learn_contact:
+      keys.append("contact_forces")
+    batches = torch.stack([td.select(*keys) for td in data])
     return self._captured_update(batches)
 
   def _update_from(self, batches: TensorDict) -> dict[str, torch.Tensor]:
@@ -126,7 +140,7 @@ class WorldModelLearner:
 
       sim_ctx = td["sim_ctx"][:, 0]
 
-      pred_rep_states, pred_aux_states = self._compiled_rollout(
+      pred_rep_states, pred_aux_states, *contact_predictions = self._compiled_rollout(
         init_rep_state, actions, init_aux, sim_ctx
       )
 
@@ -138,13 +152,23 @@ class WorldModelLearner:
         all_aux_states[:, 1:],
       )
 
+      loss = loss_state
+      metrics = [loss_state.reshape(1), group_mse]
+      if self._learn_contact:
+        (contact_logits,) = contact_predictions
+        loss_contact = self._contact_loss(contact_logits, td["contact_forces"])
+        loss = loss_state + self.cfg.contact_loss_coef * loss_contact
+        metrics.append(loss_contact.reshape(1))
+
       # 3. Backprop
-      _optimize_step(self.optimizers, loss_state, self._all_params, max_norm=1.0)
+      _optimize_step(self.optimizers, loss, self._all_params, max_norm=1.0)
 
       # 4. Logging
-      stats.append(torch.cat([loss_state.unsqueeze(0), group_mse]).detach())
+      stats.append(torch.cat(metrics).detach())
 
     names = ["state", *self.loss_group_weights]
+    if self._learn_contact:
+      names.append("contact")
     means = torch.stack(stats).mean(0)
     return {f"Loss/{name}": m for name, m in zip(names, means, strict=True)}
 
@@ -154,23 +178,43 @@ class WorldModelLearner:
     actions: torch.Tensor,
     init_aux: torch.Tensor,
     sim_ctx: torch.Tensor,
-  ) -> tuple[torch.Tensor, torch.Tensor]:
+  ) -> (
+    tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+  ):
     """Autoregressive rollout over the window's actions.
 
     The prediction from the last action is never scored, so the rollout stops
     one step short.
 
     Returns:
-      (pred_rep_states, pred_aux_states), stacked on dim 1.
+      (pred_rep_states, pred_aux_states), stacked on dim 1, plus logits when enabled.
     """
     rep_state, aux = init_rep_state, init_aux
     pred_rep_states: list[torch.Tensor] = []
     pred_aux_states: list[torch.Tensor] = []
+    contact_logits: list[torch.Tensor] = []
     for k in range(actions.shape[1] - 1):
-      aux, rep_state = self.dynamics(rep_state, actions[:, k], aux, sim_ctx)
+      if self._learn_contact:
+        aux, rep_state, logits = self.dynamics.forward_with_contact(
+          rep_state, actions[:, k], aux, sim_ctx
+        )
+        contact_logits.append(logits)
+      else:
+        aux, rep_state = self.dynamics(rep_state, actions[:, k], aux, sim_ctx)
       pred_rep_states.append(rep_state)
       pred_aux_states.append(aux)
-    return torch.stack(pred_rep_states, dim=1), torch.stack(pred_aux_states, dim=1)
+    states = torch.stack(pred_rep_states, dim=1), torch.stack(pred_aux_states, dim=1)
+    if self._learn_contact:
+      return (*states, torch.stack(contact_logits, dim=1))
+    return states
+
+  @staticmethod
+  def _contact_loss(logits: torch.Tensor, forces: torch.Tensor) -> torch.Tensor:
+    # Replay row k stores PRE state/action and contact loads from that same step.
+    hand_forces = forces[:, :-1].unflatten(-1, (4, 3))[..., :2]
+    left, right = (hand_forces.amax(dim=-2) > 0.1).long().unbind(-1)
+    labels = left + 2 * right  # none, left, right, both
+    return torch.nn.functional.cross_entropy(logits.flatten(0, 1), labels.flatten())
 
   def _compute_losses(
     self,
