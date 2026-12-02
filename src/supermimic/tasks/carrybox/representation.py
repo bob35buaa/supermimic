@@ -90,7 +90,12 @@ class CarryBoxRepresentation(GenCoordRepresentation):
       for value in self._termination_thresholds.values()
     ):
       raise ValueError("CarryBox failure thresholds must be finite and positive")
+    from .physics import CONTACT_REWARD_TERM, contact_history, contact_reward_spec
+
     actual_weights = {name: term.weight for name, term in env.cfg.rewards.items()}
+    if contact_reward_spec(env.cfg) is not None:
+      contact_history(env)
+      actual_weights.pop(CONTACT_REWARD_TERM)
     if actual_weights != CARRYBOX_REWARD_WEIGHTS:
       raise ValueError("CarryBox M0 physics and model reward weights differ")
 

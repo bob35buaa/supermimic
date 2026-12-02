@@ -17,6 +17,7 @@ from supermimic.scripts.train_utils import (
   download_registry_motions,
   setup_device,
 )
+from supermimic.tasks.carrybox.physics import ContactRewardMode, add_contact_reward
 
 
 @dataclass
@@ -29,6 +30,10 @@ class TrainConfig:
   device: str | None = None
   registry_name: str | None = "supermimic/wandb-registry-motions/lafan_run1_subject5"
   motion_file: str | None = None
+  contact_reward_mode: ContactRewardMode = "off"
+  """CarryBox hand contact consistency reward, C1 sugar or C2 strict."""
+  contact_reward_weight: float = 0.0
+  """Weight on the bounded contact reward rate before control-period scaling."""
 
   @staticmethod
   def from_task(task_id: str) -> "TrainConfig":
@@ -93,6 +98,13 @@ def main() -> None:
   from supermimic.runners.run_config import check_representation_matches
 
   check_representation_matches(chosen_task, args.runner.representation)
+  if args.contact_reward_mode != "off" and (
+    args.runner.representation != "carrybox" or args.runner.wm.contact_loss_coef <= 0.0
+  ):
+    raise ValueError(
+      "Contact reward requires CarryBox and positive C0 contact supervision"
+    )
+  add_contact_reward(args.env, args.contact_reward_mode, args.contact_reward_weight)
 
   args.env.commands["motion"].sampling_mode = (
     "external" if args.runner.sampling_mode == "return" else args.runner.sampling_mode

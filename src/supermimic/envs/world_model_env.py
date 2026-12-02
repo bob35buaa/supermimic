@@ -86,9 +86,7 @@ class WorldModelEnv:
   ) -> tuple[TensorDict, torch.Tensor, torch.Tensor]:
     """Advance one step. Termination and reward score the post-step state against
     the pre-step reference frame, as the simulator does before advancing the clip."""
-    self.aux_state, self.rep_state = self.dynamics(
-      self.rep_state, actions, self.aux_state, self.sim_ctx
-    )
+    self.aux_state, self.rep_state, bonus = self._transition(actions)
     self.joint_state = self.representation.joint_state(self.rep_state)
     term_prob = self._compute_term_prob(self.aux_state, *self._ref_body_state[:2])
     rewards = self.representation.compute_wm_reward_from_reference(
@@ -99,6 +97,8 @@ class WorldModelEnv:
       self.last_actions,
       *self._ref_body_state,
     )
+    if bonus is not None:
+      rewards = rewards + bonus
     self.last_actions = actions
 
     self._compute_commands()
@@ -110,6 +110,12 @@ class WorldModelEnv:
     self._latest_sensor = self._synth_sensor()
 
     return self.get_observations(), rewards, term_prob
+
+  def _transition(
+    self, actions: torch.Tensor
+  ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    aux, rep = self.dynamics(self.rep_state, actions, self.aux_state, self.sim_ctx)
+    return aux, rep, None
 
   def _synth_sensor(self) -> torch.Tensor:
     """Synthesize the actor's sensor from the current WM state."""

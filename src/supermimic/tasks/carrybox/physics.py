@@ -1,7 +1,10 @@
 """Actual POST-state and substep contact capture before any automatic reset."""
 
+import math
+from typing import Literal
+
 import torch
-from mjlab.managers import RecorderTerm
+from mjlab.managers import RecorderTerm, RewardTermCfg
 from mjlab.utils.lab_api.math import matrix_from_quat
 
 from .observations import box_state
@@ -9,6 +12,54 @@ from .rewards import (
   carrybox_reward_terms,
   carrybox_termination_errors,
 )
+
+ContactRewardMode = Literal["off", "sugar", "strict"]
+CONTACT_REWARD_TERM = "hand_contact_consistency"
+
+
+def add_contact_reward(cfg, mode: ContactRewardMode, weight: float) -> None:
+  if mode == "off" and weight == 0.0:
+    return
+  if mode not in ("sugar", "strict") or not math.isfinite(weight) or weight <= 0.0:
+    raise ValueError(
+      "Contact reward needs sugar or strict mode and a positive finite weight"
+    )
+  _check_contact_period(cfg)
+  cfg.rewards[CONTACT_REWARD_TERM] = RewardTermCfg(
+    func=measured_contact_reward, weight=weight, params={"mode": mode}
+  )
+
+
+def contact_reward_spec(cfg) -> tuple[Literal["sugar", "strict"], float] | None:
+  term = cfg.rewards.get(CONTACT_REWARD_TERM)
+  if term is None:
+    return None
+  mode = term.params.get("mode")
+  if (
+    term.func is not measured_contact_reward
+    or mode not in ("sugar", "strict")
+    or not math.isfinite(term.weight)
+    or term.weight <= 0.0
+  ):
+    raise ValueError("Invalid CarryBox contact reward term")
+  _check_contact_period(cfg)
+  return mode, term.weight
+
+
+def _check_contact_period(cfg) -> None:
+  if cfg.decimation != 4 or not math.isclose(cfg.sim.mujoco.timestep, 0.005):
+    raise ValueError("Contact reward needs four 5 ms physics substeps per control")
+  if not cfg.scale_rewards_by_dt:
+    raise ValueError("CarryBox contact reward needs dt-scaled rewards")
+
+
+def contact_consistency(
+  p11: torch.Tensor,
+  p00: torch.Tensor,
+  intent: torch.Tensor,
+  mode: Literal["sugar", "strict"],
+) -> torch.Tensor:
+  return torch.where(intent, p11, 1.0 - p11 if mode == "sugar" else p00)
 
 
 def physical_state(env):
@@ -106,3 +157,21 @@ def termination(env, name, threshold):
 
 def reward(env, name):
   return prepare_post(env).post_reward_terms[name]
+
+
+def measured_contact_reward(env, mode: Literal["sugar", "strict"]) -> torch.Tensor:
+  command = prepare_post(env)
+  recorder = env.recorder_manager.get_term("carrybox_transition")
+  forces = recorder.contact_forces
+  if forces.shape[-2:] != (4, 3):
+    raise ValueError("CarryBox contact reward needs a complete four-substep history")
+  hand_forces = forces[..., :2]
+  loaded = hand_forces.amax(dim=-2) > 0.1
+  intent = command.motion.contact_intent[recorder.pre_frames]
+  score = contact_consistency(
+    loaded.all(dim=-1).to(forces.dtype),
+    (~loaded.any(dim=-1)).to(forces.dtype),
+    intent,
+    mode,
+  )
+  return score.masked_fill(~torch.isfinite(hand_forces).all(dim=(-1, -2)), 0.0)
