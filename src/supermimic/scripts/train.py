@@ -17,7 +17,11 @@ from supermimic.scripts.train_utils import (
   download_registry_motions,
   setup_device,
 )
-from supermimic.tasks.carrybox.physics import ContactRewardMode, add_contact_reward
+from supermimic.tasks.carrybox.physics import (
+  ContactRewardMode,
+  add_contact_reward,
+  add_hand_box_rewards,
+)
 
 
 @dataclass
@@ -34,6 +38,10 @@ class TrainConfig:
   """CarryBox hand contact consistency reward, C1 sugar or C2 strict."""
   contact_reward_weight: float = 0.0
   """Weight on the bounded contact reward rate before control-period scaling."""
+  hand_box_pos_weight: float = 0.0
+  """R1 hand-box position reward weight. Prototype activation weight is 0.125."""
+  hand_box_ori_weight: float = 0.0
+  """R2 hand-box orientation reward weight. Prototype activation weight is 0.125."""
 
   @staticmethod
   def from_task(task_id: str) -> "TrainConfig":
@@ -105,6 +113,11 @@ def main() -> None:
       "Contact reward requires CarryBox and positive C0 contact supervision"
     )
   add_contact_reward(args.env, args.contact_reward_mode, args.contact_reward_weight)
+  if args.runner.representation != "carrybox" and (
+    args.hand_box_pos_weight or args.hand_box_ori_weight
+  ):
+    raise ValueError("Hand-box reward terms require CarryBox")
+  add_hand_box_rewards(args.env, args.hand_box_pos_weight, args.hand_box_ori_weight)
 
   args.env.commands["motion"].sampling_mode = (
     "external" if args.runner.sampling_mode == "return" else args.runner.sampling_mode

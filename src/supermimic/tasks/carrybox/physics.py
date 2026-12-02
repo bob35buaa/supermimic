@@ -9,6 +9,8 @@ from mjlab.utils.lab_api.math import matrix_from_quat
 
 from .observations import box_state
 from .rewards import (
+  HAND_BOX_REWARD_TERMS,
+  HandBoxGeometry,
   carrybox_reward_terms,
   carrybox_termination_errors,
 )
@@ -44,6 +46,37 @@ def contact_reward_spec(cfg) -> tuple[Literal["sugar", "strict"], float] | None:
     raise ValueError("Invalid CarryBox contact reward term")
   _check_contact_period(cfg)
   return mode, term.weight
+
+
+def add_hand_box_rewards(cfg, pos_weight: float, ori_weight: float) -> None:
+  weights = (pos_weight, ori_weight)
+  if any(not math.isfinite(weight) or weight < 0.0 for weight in weights):
+    raise ValueError("Hand-box reward weights must be finite and nonnegative")
+  if any(weights) and not cfg.scale_rewards_by_dt:
+    raise ValueError("CarryBox hand-box rewards need dt-scaled rewards")
+  for name, weight in zip(HAND_BOX_REWARD_TERMS, weights, strict=True):
+    if weight > 0.0:
+      cfg.rewards[name] = RewardTermCfg(
+        func=reward, weight=weight, params={"name": name}
+      )
+
+
+def hand_box_reward_weights(cfg) -> dict[str, float]:
+  weights = {}
+  for name in HAND_BOX_REWARD_TERMS:
+    term = cfg.rewards.get(name)
+    if term is None:
+      continue
+    if (
+      term.func is not reward
+      or term.params != {"name": name}
+      or not cfg.scale_rewards_by_dt
+      or not math.isfinite(term.weight)
+      or term.weight <= 0.0
+    ):
+      raise ValueError(f"Invalid CarryBox reward term {name}")
+    weights[name] = term.weight
+  return weights
 
 
 def _check_contact_period(cfg) -> None:
@@ -103,6 +136,32 @@ class CarryBoxTransitionRecorder(RecorderTerm):
       self.num_envs, env.cfg.decimation, 3, device=self.device
     )
     self.pre_frames = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
+    self.hand_geometry = (
+      self._hand_geometry(env) if hand_box_reward_weights(env.cfg) else None
+    )
+
+  def _hand_geometry(self, env) -> HandBoxGeometry:
+    model = env.sim.mj_model
+    command = env.command_manager.get_term("motion")
+    sides = ("left", "right")
+    wrists = [f"{side}_wrist_yaw_link" for side in sides]
+    geoms = [model.geom(f"robot/{side}_hand_collision").id for side in sides]
+    if model.geom_bodyid[geoms].tolist() != [
+      model.body(f"robot/{name}").id for name in wrists
+    ]:
+      raise ValueError(
+        "CarryBox rubber-hand meshes must be attached to the wrist links"
+      )
+    rot = matrix_from_quat(self.post_state.new_tensor(model.geom_quat[geoms]))
+    bounds_center = self.post_state.new_tensor(
+      model.geom_aabb[geoms].reshape(2, 2, 3)[:, 0]
+    )
+    point = self.post_state.new_tensor(model.geom_pos[geoms]) + (
+      rot @ bounds_center.unsqueeze(-1)
+    ).squeeze(-1)
+    return HandBoxGeometry(
+      [command.cfg.body_names.index(name) for name in wrists], point, rot
+    )
 
 
 def prepare_post(env):
@@ -123,6 +182,7 @@ def prepare_post(env):
     command.robot_body_ang_vel_w,
   )
   reference = command.reference()
+  hand_geometry = recorder.hand_geometry
   command.post_reward_terms = carrybox_reward_terms(
     body_state,
     recorder.post_state[:, 71:],
@@ -132,6 +192,12 @@ def prepare_post(env):
     reference,
     command.robot.data.soft_joint_pos_limits,
     command.reward_anchor_index,
+    hand_geometry=hand_geometry,
+    contact_intent=(
+      command.motion.contact_intent[recorder.pre_frames]
+      if hand_geometry is not None
+      else None
+    ),
   )
   command.post_termination_errors = carrybox_termination_errors(
     body_state[0],

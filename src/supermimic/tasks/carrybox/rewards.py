@@ -6,6 +6,8 @@ terms are intentionally absent from both paths in the M0 baseline.
 
 from __future__ import annotations
 
+from typing import NamedTuple
+
 import torch
 from mjlab.utils.lab_api.math import matrix_from_quat, quat_inv, quat_mul, yaw_quat
 
@@ -29,6 +31,7 @@ CARRYBOX_REWARD_WEIGHTS = {
   "joint_limit": -10.0,
 }
 CARRYBOX_MAX_REWARD = sum(w for w in CARRYBOX_REWARD_WEIGHTS.values() if w > 0)
+HAND_BOX_REWARD_TERMS = ("hand_box_pos", "hand_box_ori")
 CARRYBOX_TERMINATION_THRESHOLDS = {
   "anchor_pos": 0.3,
   "anchor_ori": 0.8,
@@ -36,6 +39,12 @@ CARRYBOX_TERMINATION_THRESHOLDS = {
   "obj_pos": 0.3,
   "obj_ori": 0.8,
 }
+
+
+class HandBoxGeometry(NamedTuple):
+  wrist_indices: list[int]
+  point_wrist: torch.Tensor
+  rot_wrist: torch.Tensor
 
 
 def rotation_angle(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
@@ -55,6 +64,52 @@ def rotation_angle(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
 
 def _apply(rotation: torch.Tensor, vector: torch.Tensor) -> torch.Tensor:
   return small_matmul(rotation, vector.unsqueeze(-1)).squeeze(-1)
+
+
+def carrybox_hand_box_terms(
+  wrist_pos_w: torch.Tensor,
+  wrist_rot_w: torch.Tensor,
+  box_state: torch.Tensor,
+  ref_wrist_pos_w: torch.Tensor,
+  ref_wrist_quat_w: torch.Tensor,
+  ref_box_state: torch.Tensor,
+  *,
+  hand_point_wrist: torch.Tensor,
+  hand_rot_wrist: torch.Tensor,
+  contact_intent: torch.Tensor,
+) -> dict[str, torch.Tensor]:
+  """Match POST hand geometry to the box-relative PRE reference geometry.
+
+  Wrist arrays have a left/right axis before the position, matrix or wxyz
+  quaternion dimensions. The reference wrists and box come from the same
+  original target frame. The fixed wrist-local point (2, 3) and rotation
+  (2, 3, 3) are from the compiled rubber-hand collision meshes. Use the
+  mesh bounds center transformed by geom_quat and geom_pos as the point.
+  Both box states start with the world position and wxyz quaternion.
+
+  Each unweighted score is in [0, 1], with zero outside the boolean PRE
+  contact intent. Prototype scales are 5 cm and 0.35 rad.
+  """
+
+  def in_box(wrist_pos, wrist_rot, box):
+    world_to_box = matrix_from_quat(box[..., 3:7]).transpose(-1, -2).unsqueeze(-3)
+    hand_pos = wrist_pos + _apply(wrist_rot, hand_point_wrist)
+    hand_rot = small_matmul(wrist_rot, hand_rot_wrist)
+    return (
+      _apply(world_to_box, hand_pos - box[..., None, :3]),
+      small_matmul(world_to_box, hand_rot),
+    )
+
+  point, rotation = in_box(wrist_pos_w, wrist_rot_w, box_state)
+  ref_point, ref_rotation = in_box(
+    ref_wrist_pos_w, matrix_from_quat(ref_wrist_quat_w), ref_box_state
+  )
+  pos_error = (point - ref_point).square().sum(-1).mean(-1)
+  ori_error = rotation_angle(rotation, ref_rotation).square().mean(-1)
+  return {
+    "hand_box_pos": torch.where(contact_intent, torch.exp(-pos_error / 0.05**2), 0.0),
+    "hand_box_ori": torch.where(contact_intent, torch.exp(-ori_error / 0.35**2), 0.0),
+  }
 
 
 def align_reference_bodies(
@@ -85,6 +140,9 @@ def carrybox_reward_terms(
   reference: tuple[torch.Tensor, ...],
   soft_joint_pos_limits: torch.Tensor,
   anchor_index: int = 7,
+  *,
+  hand_geometry: HandBoxGeometry | None = None,
+  contact_intent: torch.Tensor | None = None,
 ) -> dict[str, torch.Tensor]:
   """Score POST state against PRE reference; body rotations are matrices.
 
@@ -145,6 +203,23 @@ def carrybox_reward_terms(
   terms["joint_limit"] = (
     (lo - joint_pos).clamp_min(0) + (joint_pos - hi).clamp_min(0)
   ).sum(-1)
+  if hand_geometry is not None:
+    if contact_intent is None:
+      raise ValueError("Hand-box rewards require PRE contact intent")
+    wrists = hand_geometry.wrist_indices
+    terms.update(
+      carrybox_hand_box_terms(
+        pos[..., wrists, :],
+        rot[..., wrists, :, :],
+        box_state,
+        ref_pos[..., wrists, :],
+        ref_quat[..., wrists, :],
+        ref_box,
+        hand_point_wrist=hand_geometry.point_wrist,
+        hand_rot_wrist=hand_geometry.rot_wrist,
+        contact_intent=contact_intent,
+      )
+    )
   return terms
 
 

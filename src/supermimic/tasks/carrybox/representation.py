@@ -26,6 +26,7 @@ from supermimic.tasks.carrybox.observations import (
 from supermimic.tasks.carrybox.rewards import (
   CARRYBOX_REWARD_WEIGHTS,
   CARRYBOX_TERMINATION_THRESHOLDS,
+  HandBoxGeometry,
   align_reference_bodies,
   carrybox_reward_terms,
   carrybox_termination_errors,
@@ -65,6 +66,8 @@ class CarryBoxRepresentation(GenCoordRepresentation):
     self.full_state_dim = 84
     self.rep_state_dim = 83
     self.prediction_dim = 41
+    self._reward_weights = CARRYBOX_REWARD_WEIGHTS
+    self._hand_box_geometry: HandBoxGeometry | None = None
 
   def bind(self, env, sim_context) -> None:
     super().bind(env, sim_context)
@@ -90,14 +93,31 @@ class CarryBoxRepresentation(GenCoordRepresentation):
       for value in self._termination_thresholds.values()
     ):
       raise ValueError("CarryBox failure thresholds must be finite and positive")
-    from .physics import CONTACT_REWARD_TERM, contact_history, contact_reward_spec
+    from .physics import (
+      CONTACT_REWARD_TERM,
+      CarryBoxTransitionRecorder,
+      contact_history,
+      contact_reward_spec,
+      hand_box_reward_weights,
+    )
 
     actual_weights = {name: term.weight for name, term in env.cfg.rewards.items()}
     if contact_reward_spec(env.cfg) is not None:
       contact_history(env)
       actual_weights.pop(CONTACT_REWARD_TERM)
-    if actual_weights != CARRYBOX_REWARD_WEIGHTS:
+    shaping_weights = hand_box_reward_weights(env.cfg)
+    self._reward_weights = CARRYBOX_REWARD_WEIGHTS | shaping_weights
+    if actual_weights != self._reward_weights:
       raise ValueError("CarryBox M0 physics and model reward weights differ")
+    self._hand_box_geometry = None
+    if shaping_weights:
+      recorder = env.recorder_manager.get_term("carrybox_transition")
+      if (
+        not isinstance(recorder, CarryBoxTransitionRecorder)
+        or recorder.hand_geometry is None
+      ):
+        raise ValueError("Hand-box reward terms need compiled CarryBox hand geometry")
+      self._hand_box_geometry = recorder.hand_geometry
 
   def represent(self, full_state: torch.Tensor) -> torch.Tensor:
     if full_state.shape[-1] != self.full_state_dim:
@@ -261,7 +281,11 @@ class CarryBoxRepresentation(GenCoordRepresentation):
       matrix_to_quat(pre_rot[..., self._anchor_index, :, :]),
       self._anchor_index,
     )
-    return (*bodies, ref_box, motion.joint_pos[motion_times], *aligned)
+    reference = (*bodies, ref_box, motion.joint_pos[motion_times], *aligned)
+    # Keep PRE intent with the pose target until the POST step is scored.
+    if self._hand_box_geometry is not None:
+      return (*reference, motion.contact_intent[motion_times])
+    return reference
 
   def compute_wm_reward_from_reference(
     self,
@@ -278,12 +302,14 @@ class CarryBoxRepresentation(GenCoordRepresentation):
       next_joint_state[..., :29],
       action,
       last_action,
-      reference,
+      reference[:8],
       self._soft_joint_pos_limits,
       self._anchor_index,
+      hand_geometry=self._hand_box_geometry,
+      contact_intent=reference[8] if self._hand_box_geometry is not None else None,
     )
     return self.dt * sum(
-      CARRYBOX_REWARD_WEIGHTS[name] * value for name, value in terms.items()
+      weight * terms[name] for name, weight in self._reward_weights.items()
     )
 
   def compute_term_prob(self, aux_state, rep_state, *reference, softness):
@@ -292,7 +318,7 @@ class CarryBoxRepresentation(GenCoordRepresentation):
       pos,
       rot,
       self.box_state(aux_state, rep_state),
-      reference,
+      reference[:8],
       self._anchor_index,
       self._ee_indices,
     )
